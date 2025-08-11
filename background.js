@@ -1,67 +1,106 @@
-// Copyright (c) 2019 SafetyCulture Pty Ltd. All Rights Reserved.
-
-// Map of Panel connections. The 'tabId' is used as key.
-// There are two connections/ports for every tabId
-// 1) Port to the panel script
-// 2) Port to the content script
-//
-// Example:
-// connections[1].panel => pane port
-// connections[1].content => content port
+// background.js (Manifest V3 service worker)
+// Bridges two long-lived ports per tab: "panel" (DevTools) <-> "content" (content script)
+// The service worker stays alive while a port is connected.
 
 /* global chrome */
 
-let connections = {};
+// Use a Map for easier cleanup/iteration
+// connections: Map<tabId, { panel?: chrome.runtime.Port, content?: chrome.runtime.Port }>
+const connections = new Map();
 
-// eslint-disable-next-line no-undef
-chrome.runtime.onConnect.addListener(port => {
-  if (port.name !== "panel" && port.name !== "content") {
-    return;
+/**
+ * Get or create the connection bucket for a tabId.
+ * @param {number} tabId
+ * @returns {{panel?: chrome.runtime.Port, content?: chrome.runtime.Port}}
+ */
+function getBucket(tabId) {
+  let bucket = connections.get(tabId);
+  if (!bucket) {
+    bucket = {};
+    connections.set(tabId, bucket);
   }
+  return bucket;
+}
 
-  let extensionListener = message => {
-    const tabId = port.sender?.tab?.id >= 0 ? port.sender.tab.id : message.tabId;
+/**
+ * Resolve a tabId for a given port + optional message.tabId fallback.
+ * - DevTools ports usually **don’t** have sender.tab, so we expect an "init" message with tabId.
+ */
+function resolveTabId(port, message) {
+  if (port?.sender?.tab?.id >= 0) return port.sender.tab.id;
+  if (typeof message?.tabId === 'number' && message.tabId >= 0) return message.tabId;
+  return undefined;
+}
 
-    // The original connection event doesn't include the tab ID of the
-    // DevTools page, so we need to send it explicitly (attached
-    // to the 'init' event).
-    if (message.action === "init") {
-      if (!connections[tabId]) {
-        connections[tabId] = {};
+// MV3: Service worker starts on events. This keeps it alive while ports are connected.
+chrome.runtime.onConnect.addListener((port) => {
+  // Only accept the two channel names we route between.
+  if (port.name !== 'panel' && port.name !== 'content') return;
+
+  /**
+   * Handle all messages from this port.
+   */
+  function onPortMessage(message) {
+    const tabId = resolveTabId(port, message);
+    if (tabId === undefined) {
+      // We can't associate this message with a tab yet. Expect "init" with tabId from DevTools.
+      if (message?.action !== 'init') {
+        // Optionally, you can log or ignore silently:
+        console.warn('[grpc-web-devtools] Missing tabId; send {action:"init", tabId} first.');
       }
-      connections[tabId][port.name] = port;
       return;
     }
 
-    // Other messages are relayed to specified target if any
-    // and if the connection exists.
-    if (message.target) {
-      const conn = connections[tabId][message.target];
-      if (conn) {
-        conn.postMessage(message);
+    // First-time init: store this port under the tab bucket
+    if (message?.action === 'init') {
+      const bucket = getBucket(tabId);
+      bucket[port.name] = port; // port.name is 'panel' or 'content'
+      return;
+    }
+
+    // Relay to the other side if target is provided and exists
+    if (message?.target) {
+      const bucket = connections.get(tabId);
+      if (!bucket) return;
+      const targetPort = bucket[message.target]; // 'panel' or 'content'
+      if (targetPort) {
+        try {
+          targetPort.postMessage(message);
+        } catch (err) {
+          // Target may have disconnected; clean up
+          console.warn('[grpc-web-devtools] postMessage failed:', err);
+        }
       }
     }
-  };
+  }
 
-  // Listen to messages sent from the panel script.
-  port.onMessage.addListener(extensionListener);
+  port.onMessage.addListener(onPortMessage);
 
-  // Remove panel connection on disconnect.
-  port.onDisconnect.addListener(function (port) {
-    port.onMessage.removeListener(extensionListener);
+  // Cleanup when this port disconnects
+  port.onDisconnect.addListener((p) => {
+    try {
+      p.onMessage.removeListener(onPortMessage);
+    } catch (_) {}
 
-    const tabs = Object.keys(connections);
-    for (let i = 0, len = tabs.length; i < len; i++) {
-      if (connections[tabs[i]][port.name] === port) {
-        delete connections[tabs[i]][port.name];
-
-        // If there is not port associated to the tab, remove it
-        // from the connections map.
-        if (Object.keys(connections[tabs[i]]).length === 0) {
-          delete connections[tabs[i]];
+    // Remove this port from any tab bucket it belongs to
+    for (const [tabId, bucket] of connections) {
+      if (bucket[port.name] === p) {
+        delete bucket[port.name];
+        if (!bucket.panel && !bucket.content) {
+          connections.delete(tabId);
         }
         break;
       }
     }
   });
+});
+
+// Extra hygiene: when a tab closes, drop its bucket
+chrome.tabs?.onRemoved.addListener((tabId) => {
+  connections.delete(tabId);
+});
+
+// Optional: helps with debugging service worker lifecycle in MV3
+chrome.runtime.onInstalled.addListener(() => {
+  console.log('[grpc-web-devtools] installed');
 });
